@@ -19,7 +19,7 @@ const ROUTERAPI_HOST = 'routerapi.ru';
 // поэтому все эти маршруты оставались открытыми даже при заданном RELAY_TOKEN —
 // включая чтение фото чужого лота из Telegram.
 const RELAY_TOKEN = process.env.RELAY_TOKEN || '';
-const SERVER_VERSION = '2.2.0';
+const SERVER_VERSION = '2.3.0';
 
 function tokenFrom(req) {
     return String(req.get('x-relay-token') || req.query.token || '').trim();
@@ -42,12 +42,32 @@ app.use(['/api/v1', '/tg'], (req, res, next) => {
     return res.status(401).json({ error: { message: 'Неверный или отсутствующий токен доступа' } });
 });
 
-// 🧠 Модель распознавания. 25.11 сравнил на реальных скриншотах (5 фото, лот Blitz):
-//   gpt-4o-mini  — 25 названий за 1,35 ₽, часть выдумана («M60A1», «Panzer IV», «Hellcat»),
-//                  а на ПК-скриншоте вообще выдал ряд T-34, T-43, T-44, T-55 — галлюцинация;
-//   gemini-2.5-flash — 28 названий за 0,16 ₽, все реальные, и на ПК прочитал 37 из 38.
-// Gemini и в 8 раз дешевле, и не додумывает. Поэтому основная модель — она.
-const MODEL = process.env.MODEL_NAME || 'google/gemini-2.5-flash';
+// 🧠 МОДЕЛЬ РАСПОЗНАВАНИЯ — ЦЕПОЧКА, А НЕ ОДНО ИМЯ.
+// 28.11 RouterAPI УДАЛИЛ google/gemini-2.5-flash: на него пришло
+// «404 Unknown model: gemini-2.5-flash». Сервер повторял этот 404 четыре раза
+// (по 10 с), потом отдавал клиенту 503 — и лот висел по две минуты на каждой
+// попытке, а владелец видел «503» и не понимал, что модель просто исчезла.
+// Теперь моделей несколько: не нашлась одна — сразу берём следующую.
+//
+// Замер 28.11 на реальном лоте Blitz (5 фото, одно фото на запрос):
+//   openai/gpt-4.1-mini        27 названий,  5686 ток, 14,5 с  <- победитель
+//   google/gemini-3.8-flash    25 названий,  8952 ток, 54,2 с
+//   google/gemini-3-flash-preview 25 названий, 12025 ток, 44,3 с
+//   google/gemini-3.5-flash    25 названий, 22736 ток, 80,0 с (и один обрыв)
+//   google/gemini-3.7-flash    15 названий,  3069 ток, 623,0 с (4 обрыва — не годится)
+// 13 танков прочитали ВСЕ модели одинаково — значит чтение честное, без выдумок.
+const MODEL_CANDIDATES = process.env.MODEL_NAME
+    ? [process.env.MODEL_NAME]
+    : [
+        'openai/gpt-4.1-mini',
+        'google/gemini-3.8-flash',
+        'google/gemini-3-flash-preview',
+        'openai/gpt-4o-mini'
+    ];
+let modelIdx = 0;
+const MODEL = () => MODEL_CANDIDATES[Math.min(modelIdx, MODEL_CANDIDATES.length - 1)];
+// Сколько раз пробовать следующую модель, прежде чем считать пачку окончательно потерянной.
+const MAX_MODEL_SWITCH = MODEL_CANDIDATES.length - 1;
 // 🚨 CHUNK_SIZE = 1 — ОДНО фото на запрос. 25.11 замерено на реальном лоте ПК:
 //   пачка из 2 фото в одном запросе -> модель читала 15 из 20 названий с одного снимка;
 //   то же фото отдельным запросом   -> 20 из 20, и три прогона подряд дали 20/20/20.
@@ -95,12 +115,18 @@ async function resolveAny(hostname) {
     try { return await dns.promises.lookup(hostname); } catch (e) { const ip = await dohResolve(hostname); return { address: ip }; }
 }
 
+// ⏱ ТАЙМАУТ ОТВЕТА. 28.11 в боевом прогоне две пачки из пяти обрывались по
+// «Timeout 45s», потом повтор проходил за 3 с. Каждая такая пачка съедала 45 с,
+// и лот из 5 фото считался 136 с вместо 15. Vision-запрос с detail high на
+// холодную модель спокойно идёт дольше 45 с — 45 было мало. Ставим 120 с.
+const RESPONSE_TIMEOUT_MS = Number(process.env.RESPONSE_TIMEOUT_MS) || 120000;
+
 function rawHttp(host, path, method, headers, body) {
     method = method || 'GET'; headers = headers || [];
     return new Promise((resolve, reject) => {
         resolveAny(host).then(({ address }) => {
             const sock = net.connect(443, address, () => {
-                sock.setTimeout(45000, () => { sock.destroy(); reject(new Error('Timeout 45s')); });
+                sock.setTimeout(RESPONSE_TIMEOUT_MS, () => { sock.destroy(); reject(new Error('Timeout ' + Math.round(RESPONSE_TIMEOUT_MS / 1000) + 's')); });
 
                 const t = tls.connect({ socket: sock, servername: host }, () => {
                     let h = method + ' ' + path + ' HTTP/1.1\r\nHost: ' + host + '\r\nUser-Agent: relay\r\nConnection: close\r\n';
@@ -110,7 +136,32 @@ function rawHttp(host, path, method, headers, body) {
                 });
                 let raw = Buffer.alloc(0);
                 let settled = false;
-                t.on('data', c => { raw = Buffer.concat([raw, c]); });
+
+                // 🚨 ГЛАВНЫЙ ТОРМОЗ, найденный 28.11. Ответ ждали только по 'end'/'close'.
+                // RouterAPI присылал тело целиком, но соединение не закрывал — и сервер
+                // сидел до таймаута (45 с, потом 120 с), хотя данные уже лежали в raw.
+                // В логе это выглядело как «сеть (Timeout 120s), повтор», а повтор
+                // отвечал мгновенно. Из-за этого лот из 5 фото считался 136–158 с
+                // вместо 15. Теперь завершаем сразу, как только тело собралось целиком.
+                const bodyComplete = () => {
+                    const idx = raw.indexOf('\r\n\r\n');
+                    if (idx === -1) return false;
+                    const head = raw.slice(0, idx).toString('latin1');
+                    const have = raw.length - (idx + 4);
+                    const cl = /content-length:\s*(\d+)/i.exec(head);
+                    if (cl) return have >= Number(cl[1]);
+                    if (/transfer-encoding:\s*chunked/i.test(head)) {
+                        // Признак конца chunked-ответа — «0\r\n\r\n» в самом хвосте.
+                        const tail = raw.slice(Math.max(idx + 4, raw.length - 8)).toString('latin1');
+                        return /0\r\n\r\n\s*$/.test(tail);
+                    }
+                    return false;
+                };
+
+                t.on('data', c => {
+                    raw = Buffer.concat([raw, c]);
+                    if (bodyComplete()) finish('body-complete');
+                });
 
                 // Раньше ответ собирался только по 'end'. Если соединение закрывалось
                 // без него (обрыв на стороне RouterAPI, RST), промис не завершался
@@ -240,7 +291,7 @@ app.get('/tg/file', async (req, res) => {
     } catch (e) { res.status(500).send(String(e.message)); }
 });
 
-app.get('/', (req, res) => res.send('Relay OK (RouterAPI + ' + MODEL + ', detail high, 1 фото на запрос) | partial-guard v2 | v' + SERVER_VERSION + ' | auth: ' + (RELAY_TOKEN ? 'on' : 'off')));
+app.get('/', (req, res) => res.send('Relay OK (RouterAPI + ' + MODEL() + ', detail high, 1 фото на запрос) | partial-guard v2 | v' + SERVER_VERSION + ' | auth: ' + (RELAY_TOKEN ? 'on' : 'off')));
 app.get('/api/v1/models', (req, res) => res.json({ data: [{ id: 'routerapi-vision' }] }));
 
 function extractImages(oai) {
@@ -336,12 +387,12 @@ function sendRouterAPI(oai, res, done) {
 
         const sub = replaceImages(oai, chunks[ci]);
         const body = JSON.stringify({
-            model: MODEL,
+            model: MODEL(),
             messages: sub.messages,
             max_tokens: MAX_TOKENS
         });
 
-        console.log('-> ROUTERAPI пачка ' + (ci + 1) + '/' + chunks.length + ' | модель: ' + MODEL + ' | попытка: ' + (attempt + 1));
+        console.log('-> ROUTERAPI пачка ' + (ci + 1) + '/' + chunks.length + ' | модель: ' + MODEL() + ' | попытка: ' + (attempt + 1));
 
         const path = '/api/v1/chat/completions';
         const headers = [
@@ -350,6 +401,22 @@ function sendRouterAPI(oai, res, done) {
         ];
 
         rawHttp(ROUTERAPI_HOST, path, 'POST', headers, body).then(r => {
+            // 🧠 СМЕНА МОДЕЛИ. RouterAPI убирает модели без предупреждения (так пропала
+            // gemini-2.5-flash 28.11 — пришло 404 «Unknown model»). Раньше такой 404
+            // крутился в общих повторах, и каждая пачка висела ~40 с, а клиент получал 503.
+            // Теперь любую «модельной» ошибку сразу лечим переходом на следующую модель.
+            const bodyText = (() => { try { return String(r.body || '').slice(0, 400); } catch (e) { return ''; } })();
+            const modelGone = r.status === 404
+                || /model_not_found|Unknown model|model_disabled|model_unavailable|Модель временно недоступна/i.test(bodyText);
+            if (modelGone) {
+                if (modelIdx < MODEL_CANDIDATES.length - 1) {
+                    const was = MODEL();
+                    modelIdx++;
+                    console.log('<- МОДЕЛЬ "' + was + '" не работает (' + r.status + '). Перехожу на "' + MODEL() + '" и повторяю эту же пачку.');
+                    return setTimeout(() => tryChunk(ci, attempt), 500);
+                }
+                return markFailed(ci, r.status, 'все модели недоступны: ' + bodyText.slice(0, 80));
+            }
             if (r.status === 429) {
                 if (attempt >= MAX_RETRY_429) return markFailed(ci, 429, 'лимит запросов, попытки кончились');
                 console.log('<- ROUTERAPI 429 (лимит). Жду ' + Math.round(WAIT_429_MS / 1000) + ' с...');
@@ -438,7 +505,7 @@ const PORT = Number(process.env.PORT) || 3000;
 
 server.listen(PORT, '0.0.0.0', () => {
     console.log('Relay ready (RouterAPI + Gemini, detail high) | v' + SERVER_VERSION + ' | порт ' + PORT);
-    console.log('MODEL:', MODEL);
+    console.log('MODEL:', MODEL(), '| цепочка:', MODEL_CANDIDATES.join(' -> '));
     console.log('CHUNK=' + CHUNK_SIZE + ' (одно фото на запрос) | MAX_TOKENS=' + MAX_TOKENS);
     console.log('auth: ' + (RELAY_TOKEN ? 'on' : 'off') + ' | telegram: ' + (TG_TOKEN ? 'on' : 'off') + ' | routerapi: ' + (ROUTERAPI_KEY ? 'on' : 'off'));
 });
