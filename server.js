@@ -19,7 +19,7 @@ const ROUTERAPI_HOST = 'routerapi.ru';
 // поэтому все эти маршруты оставались открытыми даже при заданном RELAY_TOKEN —
 // включая чтение фото чужого лота из Telegram.
 const RELAY_TOKEN = process.env.RELAY_TOKEN || '';
-const SERVER_VERSION = '2.3.0';
+const SERVER_VERSION = '2.4.0';
 
 function tokenFrom(req) {
     return String(req.get('x-relay-token') || req.query.token || '').trim();
@@ -59,10 +59,13 @@ app.use(['/api/v1', '/tg'], (req, res, next) => {
 const MODEL_CANDIDATES = process.env.MODEL_NAME
     ? [process.env.MODEL_NAME]
     : [
+        // 🚨 08.12: сначала ДЕШЁВЫЕ. Раньше второй шла gemini-3.8-flash (~90 коп),
+        // и как только gpt-4.1-mini отдавала 404 — все лоты жгли её.
+        // Теперь запасной дешёвый (gpt-4o-mini), а gemini — последний шанс.
         'openai/gpt-4.1-mini',
+        'openai/gpt-4o-mini',
         'google/gemini-3.8-flash',
-        'google/gemini-3-flash-preview',
-        'openai/gpt-4o-mini'
+        'google/gemini-3-flash-preview'
     ];
 let modelIdx = 0;
 const MODEL = () => MODEL_CANDIDATES[Math.min(modelIdx, MODEL_CANDIDATES.length - 1)];
@@ -291,7 +294,15 @@ app.get('/tg/file', async (req, res) => {
     } catch (e) { res.status(500).send(String(e.message)); }
 });
 
-app.get('/', (req, res) => res.send('Relay OK (RouterAPI + ' + MODEL() + ', detail high, 1 фото на запрос) | partial-guard v2 | v' + SERVER_VERSION + ' | auth: ' + (RELAY_TOKEN ? 'on' : 'off')));
+// Показываем ВСЮ цепочку: по ней видно, в каком порядке пойдут модели
+// и какая сработала последней (после деплоя это первое, что проверяем).
+app.get('/', (req, res) => res.send(
+    'Relay OK v' + SERVER_VERSION +
+    ' | модель по умолчанию: ' + MODEL_CANDIDATES[0] +
+    ' | цепочка: ' + MODEL_CANDIDATES.join(' -> ') +
+    ' | клиент может задать свою в oai.model' +
+    ' | detail high, 1 фото на запрос | auth: ' + (RELAY_TOKEN ? 'on' : 'off')
+));
 app.get('/api/v1/models', (req, res) => res.json({ data: [{ id: 'routerapi-vision' }] }));
 
 function extractImages(oai) {
@@ -344,6 +355,19 @@ function sendRouterAPI(oai, res, done) {
     const results = [];
     const failures = [];
     const t0 = Date.now();
+
+    // 🚨 08.12: ЦЕПОЧКА МОДЕЛЕЙ — ЛОКАЛЬНАЯ ДЛЯ КАЖДОГО ЗАПРОСА.
+    // Была общая переменная modelIdx, и она только росла: один 404 на дешёвой
+    // gpt-4.1-mini — и сервер до перезапуска жёг ТОЛЬКО дорогую gemini
+    // (~90 коп вместо ~7). Владелец видел счёт по рублю за запрос.
+    // Теперь: клиент присылает желаемую модель в oai.model, она пробуется
+    // ПЕРВОЙ, а цепочка не переживает запрос.
+    const requested = String((oai && oai.model) || '').trim();
+    const chain = (requested && !/^routerapi/i.test(requested))
+        ? [requested, ...MODEL_CANDIDATES.filter(m => m !== requested)]
+        : MODEL_CANDIDATES.slice();
+    let modelIdx = 0;                        // локальный индекс, не глобальный
+    const MODEL = () => chain[Math.min(modelIdx, chain.length - 1)];
 
     // Финал: считаем, сколько пачек реально прошло.
     // - ни одна не прошла  -> 503, клиент повторит весь запрос;
@@ -467,7 +491,10 @@ function sendRouterAPI(oai, res, done) {
 
 app.post('/api/v1/chat/completions', (req, res) => {
     const oai = req.body;
-    console.log('-> запрос | фото:', extractImages(oai).length);
+    // Показываем, с какой модели реально начнём: клиент может прислать свою.
+    const asked = String((oai && oai.model) || '').trim();
+    const startModel = (asked && !/^routerapi/i.test(asked)) ? asked : MODEL_CANDIDATES[0];
+    console.log('-> запрос | фото:', extractImages(oai).length, '| просили:', asked || '(не указано)', '| старт:', startModel);
     sendRouterAPI(oai, res, (ok, status, payload) => {
         if (ok) return res.status(200).type('application/json').send(payload);
         return res.status(status).type('application/json').send(payload);
